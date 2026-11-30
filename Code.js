@@ -448,14 +448,17 @@ function buildHeaderMap(sheet) {
 
 /**
  * Расчёт дневной производительности сотрудника за конкретную дату:
- * - Поиск Миссинга:
- *     • Найдено: 4.16%
- *     • Найдено + ошибка: 8.32%
- *     • Не найдено + ошибка: 8.32%
+ * - Поиск Миссинга: по СУММЕ найденного, 100% = MISSING_NORM_SUM (37 млн сум) за день
+ *     Пропуски: без штрафа до 25% нормы (9.25 млн сум пропущенного за день),
+ *     всё, что сверху, вычитается из суммы найденного.
  * - Поиск БП: 0.79% за каждый проверенный СКУ (после проверки всех ячеек)
- * - Обработка БезШК: 0.66% за каждый УНИКАЛЬНЫЙ ШК сотрудника за данный день
+ * - Обработка БезШК: 100% = BEZSHK_NORM (150) уникальных ШК за день
  * - Доп работы: 9.09% за каждый ЧАС работы
  */
+var MISSING_NORM_SUM   = 37000000; // сум найденного = 100%
+var BEZSHK_NORM        = 150;      // уникальных ШК = 100%
+var MISSING_SKIP_LIMIT = 0.25;     // пропуски без штрафа: 25% от нормы (по сумме)
+var MISSING_SKIP_TEXT  = 'Пропуск';
 function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, extraWorkRows, logHeaderMap, extraHeaderMap) {
   if (!employeeName || !targetDateStr) return 0;
 
@@ -463,6 +466,8 @@ function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, ext
   var totalPercent = 0;
   var bezshkUniqueBarcodes = {};
   var bpUniqueSkus = {};
+  var missingFoundSum = 0;
+  var missingSkipSum = 0;
   var tz = Session.getScriptTimeZone();
 
   // 1. Поиск Миссинга, Поиск БП и Обработка БезШК
@@ -489,7 +494,7 @@ function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, ext
       if (!res) {
         for (var c = 0; c < row.length; c++) {
           var valStr = String(row[c] || '').trim();
-          if (valStr === 'Найдено' || valStr === 'Найдено + ошибка' || valStr === 'Не найдено + ошибка' || valStr === 'Обработка БезШК') {
+          if (valStr === 'Найдено' || valStr === 'Найдено + ошибка' || valStr === 'Не найдено + ошибка' || valStr === 'Обработка БезШК' || valStr === MISSING_SKIP_TEXT) {
             res = valStr;
             break;
           }
@@ -515,10 +520,13 @@ function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, ext
       if (workType === 'Поиск БП' || col7Val === 'Поиск БП' || res === 'Поиск БП') {
         var key = barcode || ('bp_idx_' + i);
         bpUniqueSkus[key] = true;
-      } else if (res === 'Найдено') {
-        totalPercent += 4.16;
-      } else if (res === 'Найдено + ошибка' || res === 'Не найдено + ошибка') {
-        totalPercent += 8.32;
+      } else if (res === 'Найдено' || res === 'Найдено + ошибка') {
+        var colSum = (logHeaderMap && logHeaderMap['сумма найденно'] !== undefined) ? logHeaderMap['сумма найденно'] : 14;
+        missingFoundSum += parseFloat(String(row[colSum] || '').replace(/\s+/g, '').replace(',', '.')) || 0;
+      } else if (res === MISSING_SKIP_TEXT) {
+        missingSkipSum += missingRowSum(row, logHeaderMap);
+      } else if (res === 'Не найдено + ошибка' || res === 'Не найдено') {
+        // по новой норме не начисляется
       } else if (workType === 'Обработка БезШК' || res === 'MISSING/SHORTAGE' || res === 'Излишек' || res === 'MISSING / БРАК' || res === 'КОМПЕНСИРОВАН') {
         if (barcode) {
           bezshkUniqueBarcodes[barcode] = true;
@@ -531,7 +539,10 @@ function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, ext
   totalPercent += (uniqueBpCount * 0.79);
 
   var uniqueBezshkCount = Object.keys(bezshkUniqueBarcodes).length;
-  totalPercent += (uniqueBezshkCount * 0.66);
+  totalPercent += (uniqueBezshkCount * 100 / BEZSHK_NORM);
+
+  var skipPenalty = Math.max(0, missingSkipSum - MISSING_NORM_SUM * MISSING_SKIP_LIMIT);
+  totalPercent += (Math.max(0, missingFoundSum - skipPenalty) * 100 / MISSING_NORM_SUM);
 
   // 2. Доп работы (каждый час = 9.09%)
   if (extraWorkRows && extraWorkRows.length > 0) {
@@ -575,6 +586,7 @@ function updateSummarySheetManual() {
 function updateSummarySheetAuto() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   updateSummarySheet(ss);
+  try { rebuildVozvSummary(true); } catch (e) { console.error('Сводка вычерков: ' + e); }
 }
 
 /**
@@ -893,6 +905,7 @@ function onOpen() {
     .createMenu('РАО')
     .addItem('Распределить миссинг', 'distributeMissingTasks')
     .addItem('Распределить вычерки (возвраты)', 'distributeVozv')
+    .addItem('Обновить сводку вычерков', 'rebuildVozvSummary')
     .addItem('Включить фоновое обновление (30 мин)', 'setup30MinTrigger')
     .addItem('Обновить сводную таблицу сейчас', 'updateSummarySheetManual')
     .addSeparator()
@@ -1089,12 +1102,91 @@ function handleGetMissingTasks(employeeId) {
     );
   });
 
+  var skip = missingSkipStats(ss, employeeName, tasks.length);
+
   return jsonOk({
     success: true,
     tasks: tasks,
     razborTasks: razborTasks,
-    employeeName: employeeName
+    employeeName: employeeName,
+    skipFreeLeft: skip.freeLeft,
+    skipPenalty: skip.penalty,
+    skipUsed: skip.skipped
   });
+}
+
+/**
+ * Пропуски миссинга за сегодня: выдано = записи в логе за сегодня (Поиск Миссинга, вкл. пропуски)
+ * + задачи, которые сейчас на сотруднике. Лимит = floor(выдано × 25%).
+ */
+function missingSkipStats(ss, employeeName, pendingCount) {
+  var tz = Session.getScriptTimeZone();
+  var today = Utilities.formatDate(new Date(), tz, 'dd.MM.yyyy');
+  var emp = String(employeeName || '').toLowerCase().trim();
+  var logged = 0, skipped = 0, skipSum = 0;
+  var sh = getOrCreateMissingLogSheet(ss);
+  var last = sh.getLastRow();
+  if (last >= 2) {
+    var rows = sh.getRange(2, 1, last - 1, 16).getValues();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var r = rows[i];
+      if (String(r[2] || '').toLowerCase().trim() !== emp) continue;
+      if (String(r[15] || '').trim() !== 'Поиск Миссинга') continue;
+      if (parseToDateStr(r[0], tz) !== today) continue;
+      logged++;
+      if (String(r[10] || '').trim() === MISSING_SKIP_TEXT) { skipped++; skipSum += missingRowSum(r, null); }
+    }
+  }
+  var free = MISSING_NORM_SUM * MISSING_SKIP_LIMIT;
+  return { assigned: logged + (pendingCount || 0), skipped: skipped, skipSum: skipSum,
+           freeLeft: Math.max(0, free - skipSum), penalty: Math.max(0, skipSum - free) };
+}
+
+/** Сумма задачи из строки лога: Количество (L) × Цена товара (M). */
+function missingRowSum(row, hm) {
+  function num(v) { return parseFloat(String(v === null || v === undefined ? '' : v).replace(/\s+/g, '').replace(',', '.')) || 0; }
+  var cQ = (hm && hm['количество'] !== undefined) ? hm['количество'] : 11;
+  var cP = (hm && hm['цена товара'] !== undefined) ? hm['цена товара'] : 12;
+  return (num(row[cQ]) || 1) * num(row[cP]);
+}
+
+/** Пропуск задачи миссинга: задача снимается с сотрудника, запись в лог. Сверх 25% нормы — штраф в KPI. */
+function handleMissingSkip(ss, data) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var taskSheet = ss.getSheetByName(SHEET_MISSING);
+    if (!taskSheet) return jsonOk({ success: false, error: 'Лист задач не найден' });
+    var colMap = getMissingColumnMap(taskSheet);
+    var emp = String(data.employeeName || '').trim();
+    var empLower = emp.toLowerCase();
+    var rowNum = Number(data.row);
+    var last = taskSheet.getLastRow();
+    if (!rowNum || rowNum < 2 || rowNum > last) return jsonOk({ success: false, error: 'Задача не найдена' });
+
+    var all = taskSheet.getRange(2, 1, last - 1, colMap.maxCol).getValues();
+    var rowVals = all[rowNum - 2];
+    if (String(rowVals[colMap.assignee] || '').trim().toLowerCase() !== empLower) {
+      return jsonOk({ success: false, error: 'Задача уже не на вас' });
+    }
+
+    taskSheet.getRange(rowNum, colMap.result + 1).setValue(MISSING_SKIP_TEXT);
+    taskSheet.getRange(rowNum, colMap.assignee + 1).setValue('');
+
+    var qty = parseInt(rowVals[colMap.qty]) || 1;
+    var priceUnit = parseFloat(rowVals[colMap.priceUnit]) || (parseFloat(rowVals[colMap.priceTotal]) / qty) || 0;
+    getOrCreateMissingLogSheet(ss).appendRow([
+      new Date(), data.employeeId || '', emp,
+      String(rowVals[colMap.barcode] || '').trim(), String(rowVals[colMap.name] || '').trim(),
+      String(rowVals[colMap.zone] || '').trim(), String(rowVals[colMap.category] || '').trim(),
+      String(rowVals[colMap.process] || '').trim(), String(rowVals[colMap.key] || '').trim(), '',
+      MISSING_SKIP_TEXT, qty, priceUnit, 0, 0, 'Поиск Миссинга'
+    ]);
+    var st = missingSkipStats(ss, emp, 0);
+    return jsonOk({ success: true, skipFreeLeft: st.freeLeft, skipPenalty: st.penalty });
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -1103,6 +1195,7 @@ function handleGetMissingTasks(employeeId) {
 // ─────────────────────────────────────────────────────────
 function handleLogMissingResult(data) {
   var ss       = SpreadsheetApp.getActiveSpreadsheet();
+  if (data.result === MISSING_SKIP_TEXT) return handleMissingSkip(ss, data);
   var RAZBOR   = 'На разбор';
   var isRazbor = (data.result === RAZBOR);
   var resultText = data.result || '';
@@ -1895,8 +1988,9 @@ function readFbsPendingActs(sheet, cols) {
     if (!actKey || !sku) continue;
     if (fbsText(r[cols.status])) continue;                 // уже обработано
     var cells = fbsSplitCells(r[cols.cells]);
-    if (!cells.length) continue;                           // ещё не подготовлено к поиску
-    if (cols.storage >= 0 && fbsStorageBlocked(r[cols.storage])) continue;   // акт не на хранении (CARGO_PLACE / WORKPLACE)
+    var storageVal = cols.storage >= 0 ? fbsText(r[cols.storage]) : '';
+    if (!cells.length && !storageVal) continue;            // нет ни ячейки поиска, ни ячейки хранения
+    if (storageVal && fbsStorageBlocked(storageVal)) continue;   // акт не на хранении (CARGO_PLACE / WORKPLACE)
     if (!byKey[actKey]) {
       byKey[actKey] = { key: actKey, act: fbsText(r[cols.act]), rows: [] };
       acts.push(byKey[actKey]);
@@ -2071,9 +2165,10 @@ function handleLogFbsActResult(data) {
     // Остались ли в акте необработанные строки?
     var actLeft = 0;
     for (var j = 0; j < all.length; j++) {
+      var stj = cols.storage >= 0 ? fbsText(all[j][cols.storage]) : '';
       if (fbsNorm(all[j][cols.act]) === actKey && !fbsText(all[j][cols.status]) &&
-          fbsSplitCells(all[j][cols.cells]).length &&
-          !(cols.storage >= 0 && fbsStorageBlocked(all[j][cols.storage]))) actLeft++;
+          (fbsSplitCells(all[j][cols.cells]).length || stj) &&
+          !(stj && fbsStorageBlocked(stj))) actLeft++;
     }
     setFbsActLock(ctx.bpSs, employeeName, actLeft ? fbsText(data.act) : null);
 
@@ -2639,7 +2734,7 @@ function distributeVozv() {
     sheet.getRange(2, cols.order + 1, orderCol.length, 1).setValues(orderCol);
     SpreadsheetApp.flush();
 
-    buildVozvSummary(ss, sheet, cols, helpers);
+    buildVozvSummary(ss, sheet, cols);
 
     var extra = Object.keys(noHelpers).length
       ? '\n\n⚠️ Без помощников на смене (не распределено): ' + Object.keys(noHelpers).map(function (k) { return k + ' — ' + noHelpers[k]; }).join(', ')
@@ -2671,67 +2766,111 @@ function vozvColLetter(idx) {   // 0-based → A, B, ..., AA
   return s;
 }
 
-/** Лист «Сводка вычерков» на формулах (живой, без нагрузки на скрипт). */
-function buildVozvSummary(ss, dataSheet, cols, helpers) {
+/**
+ * «Сводка вычерков» — пересчитывается целиком из «Вычерков возвратов» (только значения, без формул).
+ *  • 100% = обработано: строки со статусом «Найден» / «Не найден».
+ *  • День — по «Дате поиска», сотрудник — по «Сотруднику поиска», склад — из строки товара.
+ *  • Доли по штукам и по сумме. Сумма обработано = «Цена всех товаров» обработанных строк,
+ *    Найдено сум = «Сумма найдено», Не найдено сум = обработано − найдено.
+ *  • Сверху «ВСЕ ДНИ» по складам, ниже — дни (новые сверху): люди + итоги по складам.
+ */
+function buildVozvSummary(ss, dataSheet, cols) {
+  var head = ['Дата', 'Склад', 'Сотрудник',
+              'Назначено, шт', 'Осталось, шт', 'Выполнено, %',
+              'Обработано, шт', 'Найдено, шт', 'Доля найдено, шт', 'Не найдено, шт', 'Доля не найдено, шт',
+              'Обработано, сум', 'Найдено, сум', 'Доля найдено, сум', 'Не найдено, сум', 'Доля не найдено, сум'];
+  var W = head.length;
+  var tz = 'Asia/Tashkent';
+
+  function asDate(v) {
+    if (v instanceof Date) return v;
+    var m = String(v || '').match(/(\d{2})\.(\d{2})\.(\d{4})/);
+    return m ? new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1])) : null;
+  }
+  function acc() { return { rem: 0, cnt: 0, found: 0, nf: 0, sum: 0, fsum: 0 }; }
+  function add(a, r) { a.rem += r.rem; a.cnt += r.cnt; a.found += r.found; a.nf += r.nf; a.sum += r.sum; a.fsum += r.fsum; }
+  var now = new Date();
+  var todayKey = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  var todayLabel = Utilities.formatDate(now, tz, 'dd.MM.yyyy');
+
+  var days = {};
+  var allWh = {}, allTotal = acc();
+  var lastRow = dataSheet.getLastRow();
+  if (lastRow >= 2) {
+    dataSheet.getRange(2, 1, lastRow - 1, dataSheet.getLastColumn()).getValues().forEach(function (r) {
+      var st = vozvText(r[cols.status]);
+      var wh = String(r[cols.warehouse] || '').trim() || '—';
+      var key, label, who, one;
+      if (st === 'Найден' || st === 'Не найден') {
+        var d = asDate(r[cols.searchAt]);
+        if (!d) return;
+        key = Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+        label = Utilities.formatDate(d, tz, 'dd.MM.yyyy');
+        who = String((cols.searcher >= 0 && r[cols.searcher]) || (cols.assignee >= 0 && r[cols.assignee]) || '').trim() || '—';
+        one = { rem: 0, cnt: 1, found: st === 'Найден' ? 1 : 0, nf: st === 'Не найден' ? 1 : 0,
+                sum: vozvNum(r[cols.total]), fsum: st === 'Найден' ? vozvNum(r[cols.foundSum]) : 0 };
+      } else if (!st) {
+        // не обработано: остаток на сегодня у исполнителя (или «Не назначено»)
+        if (!String(r[cols.sku] || '').trim()) return;
+        key = todayKey; label = todayLabel;
+        who = String((cols.assignee >= 0 && r[cols.assignee]) || '').trim() || 'Не назначено';
+        one = { rem: 1, cnt: 0, found: 0, nf: 0, sum: 0, fsum: 0 };
+      } else {
+        return;
+      }
+      var D = days[key] || (days[key] = { label: label, people: {}, wh: {}, all: acc() });
+      var pk = wh + '|' + who;
+      var P = D.people[pk] || (D.people[pk] = { wh: wh, name: who, a: acc() });
+      add(P.a, one);
+      add(D.wh[wh] || (D.wh[wh] = acc()), one);
+      add(D.all, one);
+      add(allWh[wh] || (allWh[wh] = acc()), one);
+      add(allTotal, one);
+    });
+  }
+
+  function line(date, wh, name, a) {
+    var nfSum = a.sum - a.fsum;
+    var asg = a.cnt + a.rem;
+    return [date, wh, name,
+      asg, a.rem, asg ? a.cnt / asg : 0,
+      a.cnt, a.found, a.cnt ? a.found / a.cnt : 0, a.nf, a.cnt ? a.nf / a.cnt : 0,
+      a.sum, a.fsum, a.sum ? a.fsum / a.sum : 0, nfSum, a.sum ? nfSum / a.sum : 0];
+  }
+
+  var out = [head], bold = [], blank = head.map(function () { return ''; });
+  Object.keys(allWh).sort().forEach(function (w) { out.push(line('ВСЕ ДНИ', w, 'Итого по складу', allWh[w])); bold.push(out.length); });
+  out.push(line('ВСЕ ДНИ', 'ВСЕГО', 'Итого', allTotal)); bold.push(out.length);
+  Object.keys(days).sort().reverse().forEach(function (k) {
+    var D = days[k];
+    out.push(blank);
+    Object.keys(D.people).map(function (pk) { return D.people[pk]; })
+      .sort(function (x, y) {
+        return x.wh.localeCompare(y.wh) || ((x.name === 'Не назначено') - (y.name === 'Не назначено')) || x.name.localeCompare(y.name);
+      })
+      .forEach(function (P) { out.push(line(D.label, P.wh, P.name, P.a)); });
+    Object.keys(D.wh).sort().forEach(function (w) { out.push(line(D.label, w, 'Итого по складу', D.wh[w])); bold.push(out.length); });
+    out.push(line(D.label, 'ВСЕГО', 'Итого', D.all)); bold.push(out.length);
+  });
+
   var sh = ss.getSheetByName(SHEET_VOZV_SUMMARY) || ss.insertSheet(SHEET_VOZV_SUMMARY);
   sh.clear();
-  var q = "'" + SHEET_VOZV + "'!";
-  var A = q + '$' + vozvColLetter(cols.assignee) + ':$' + vozvColLetter(cols.assignee);
-  var S = q + '$' + vozvColLetter(cols.status)   + ':$' + vozvColLetter(cols.status);
-  var T = q + '$' + vozvColLetter(cols.total)    + ':$' + vozvColLetter(cols.total);
-  var F = q + '$' + vozvColLetter(cols.foundSum) + ':$' + vozvColLetter(cols.foundSum);
-
-  var head = ['Склад', 'Помощник', 'Назначено, шт', 'Назначено, сум', 'Отработано, шт', 'Найдено, шт',
-              'Не найдено, шт', 'Найдено, сум', 'Осталось, шт', '% отработки'];
-  var rows = [head];
-  var sorted = helpers.slice().sort(function (a, b) {
-    return a.warehouse.localeCompare(b.warehouse) || a.name.localeCompare(b.name);
+  sh.clearFormats();
+  sh.getRange(1, 1, out.length, W).setValues(out);
+  var n = out.length - 1;
+  sh.getRange(1, 1, 1, W).setFontWeight('bold').setBackground('#4c1d95').setFontColor('#ffffff');
+  if (n > 0) {
+    sh.getRange(2, 1, n, 3).setNumberFormat('@');
+    [4, 5, 7, 8, 10].forEach(function (c) { sh.getRange(2, c, n, 1).setNumberFormat('0'); });
+    [12, 13, 15].forEach(function (c) { sh.getRange(2, c, n, 1).setNumberFormat('#,##0'); });
+    [6, 9, 11, 14, 16].forEach(function (c) { sh.getRange(2, c, n, 1).setNumberFormat('0%'); });
+  }
+  bold.forEach(function (r) {
+    sh.getRange(r, 1, 1, W).setFontWeight('bold')
+      .setBackground(String(out[r - 1][0]) === 'ВСЕ ДНИ' ? '#ddd6fe' : '#ede9fe');
   });
-  sorted.forEach(function (x, k) {
-    var r = k + 2;
-    rows.push([x.warehouse, x.name,
-      '=COUNTIFS(' + A + ';$B' + r + ')',
-      '=SUMIFS(' + T + ';' + A + ';$B' + r + ')',
-      '=COUNTIFS(' + A + ';$B' + r + ';' + S + ';"<>")',
-      '=COUNTIFS(' + A + ';$B' + r + ';' + S + ';"Найден")',
-      '=COUNTIFS(' + A + ';$B' + r + ';' + S + ';"Не найден")',
-      '=SUMIFS(' + F + ';' + A + ';$B' + r + ')',
-      '=C' + r + '-E' + r,
-      '=IFERROR(E' + r + '/C' + r + ';0)']);
-  });
-  var last = rows.length;
-  // Итоги по складам
-  var whs = [];
-  sorted.forEach(function (x) { if (whs.indexOf(x.warehouse) < 0) whs.push(x.warehouse); });
-  rows.push(['', '', '', '', '', '', '', '', '', '']);
-  whs.concat(['ВСЕГО']).forEach(function (w) {
-    var r = rows.length + 1;
-    var crit = w === 'ВСЕГО' ? null : '"' + w.replace(/"/g, '""') + '"';
-    function agg(col) {
-      var rng = col + '2:' + col + last;
-      return crit ? '=SUMIFS(' + rng + ';$A$2:$A$' + last + ';' + crit + ')' : '=SUM(' + rng + ')';
-    }
-    rows.push([w === 'ВСЕГО' ? 'ВСЕГО' : w, 'Итого по складу',
-      agg('C'), agg('D'), agg('E'), agg('F'), agg('G'), agg('H'), agg('I'),
-      '=IFERROR(E' + r + '/C' + r + ';0)']);
-  });
-
-  // Разделитель аргументов зависит от локали таблицы (ru → «;», en → «,»).
-  // Не гадаем: проверяем пробной формулой в свободной ячейке.
-  var sep = vozvFormulaSeparator(sh);
-  var isF = function (v) { return typeof v === 'string' && v[0] === '='; };
-  var values   = rows.map(function (r) { return r.map(function (v) { return isF(v) ? '' : v; }); });
-  var formulas = rows.slice(1).map(function (r) { return r.slice(2).map(function (v) { return isF(v) ? v.replace(/;/g, sep) : ''; }); });
-
-  sh.getRange(1, 1, values.length, head.length).setValues(values);
-  sh.getRange(2, 3, formulas.length, head.length - 2).setFormulas(formulas);
-  sh.getRange(1, 1, 1, head.length).setFontWeight('bold').setBackground('#4c1d95').setFontColor('#ffffff');
-  sh.getRange(2, 4, rows.length - 1, 1).setNumberFormat('#,##0');
-  sh.getRange(2, 8, rows.length - 1, 1).setNumberFormat('#,##0');
-  sh.getRange(2, 10, rows.length - 1, 1).setNumberFormat('0%');
-  sh.getRange(last + 2, 1, whs.length + 1, head.length).setFontWeight('bold').setBackground('#ede9fe');
   sh.setFrozenRows(1);
-  sh.autoResizeColumns(1, head.length);
+  sh.autoResizeColumns(1, W);
 }
 
 // ─── Выдача списка сотруднику ──────────────────────────────
@@ -2953,4 +3092,15 @@ function fbsPushToSupport(act, sku, valuesByHeader) {
     n++;
   }
   return n;
+}
+
+
+/** Меню: пересоздать «Сводку вычерков» без перераспределения. */
+function rebuildVozvSummary(silent) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(SHEET_VOZV);
+  if (!sheet) { if (silent !== true) SpreadsheetApp.getUi().alert('Лист «' + SHEET_VOZV + '» не найден.'); return; }
+  var cols = vozvColumns(sheet, false);
+  buildVozvSummary(ss, sheet, cols);
+  if (silent !== true) SpreadsheetApp.getUi().alert('✅ Сводка вычерков обновлена');
 }

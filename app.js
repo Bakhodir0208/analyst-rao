@@ -494,6 +494,7 @@ async function refreshMissingTasksInBackground() {
       const newRazbor = result.razborTasks || [];
 
       state.missing.razborTasks = newRazbor;
+      setMissingSkipInfo(result);
       updateRazborBadge();
 
       const prevTask = state.missing.tasks[state.missing.currentIndex];
@@ -530,6 +531,7 @@ async function initMissingScreen() {
     state.missing.tasks        = result.tasks || [];
     state.missing.razborTasks  = result.razborTasks || [];
     state.missing.currentIndex = 0;
+    setMissingSkipInfo(result);
     updateRazborBadge();
 
     if (state.missing.tasks.length === 0) {
@@ -843,6 +845,7 @@ function showConfirmation(result, isRazborFinal, razborTask) {
       'Не найдено + ошибка':       '❌⚠ Не найдено + ошибка',
       'На разбор':                 '🔎 На разбор',
       'Перезапись / Товар найден': '🔄 Перезапись / Товар найден',
+      'Пропуск':                   '⏭ Пропустить задачу',
     };
     labelEl.textContent = emoji[result] || result;
   }
@@ -930,10 +933,68 @@ async function confirmAndSubmit() {
 
   if (!finalResult) return;
 
+  if (finalResult === 'Пропуск') {
+    await submitMissingSkip();
+    return;
+  }
+
   if (isRazbor && rtask) {
     await submitRazborFinalResult(finalResult, rtask, foundQty, foundKey);
   } else {
     await submitMissingResult(finalResult, foundQty, foundKey);
+  }
+}
+
+// ── Пропуск задачи миссинга (лимит 25% от выданных за день) ──
+function fmtMln(n) {
+  return (Math.round((Number(n) || 0) / 100000) / 10).toLocaleString('ru-RU') + ' млн';
+}
+
+// Без штрафа можно пропустить 25% нормы (9.25 млн сум); сверх — вычитается из найденного
+function setMissingSkipInfo(r) {
+  const btn  = document.getElementById('rbPass');
+  const span = document.getElementById('rbPassLeft');
+  if (!r || r.skipFreeLeft === undefined) { if (span) span.textContent = ''; return; }
+  const penalty = Number(r.skipPenalty) || 0;
+  if (span) span.textContent = penalty > 0
+    ? `(штраф −${fmtMln(penalty)})`
+    : `(без штрафа ещё ${fmtMln(r.skipFreeLeft)})`;
+  if (btn) btn.classList.toggle('pass-penalty', penalty > 0);
+}
+
+async function submitMissingSkip() {
+  const task = state.missing.tasks[state.missing.currentIndex];
+  if (!task) return;
+  showLoader('Пропуск задачи...');
+  try {
+    const res = await apiPost({
+      action:       'logMissingResult',
+      result:       'Пропуск',
+      employeeId:   state.employeeId,
+      employeeName: state.employeeName,
+      row:          task.row,
+    });
+    if (!res || !res.success) {
+      showError((res && res.error) || 'Не удалось пропустить');
+      return;
+    }
+    setMissingSkipInfo(res);
+    state.missing.tasks = state.missing.tasks.filter(t => t.row !== task.row);
+    if (state.missing.currentIndex >= state.missing.tasks.length) {
+      state.missing.currentIndex = Math.max(0, state.missing.tasks.length - 1);
+    }
+    showSuccess('Задача пропущена ⏭');
+    if (state.missing.tasks.length === 0) {
+      setMissingState('empty');
+    } else {
+      renderMissingTask();
+      renderTaskList();
+    }
+    fetchPlanPercent();
+  } catch (e) {
+    showError('Ошибка связи с сервером');
+  } finally {
+    hideLoader();
   }
 }
 
@@ -1166,7 +1227,7 @@ async function submitRazborFinalResult(result, task, foundQty, foundKey) {
   });
 
   // Список задач
-  document.getElementById('btnShowList').addEventListener('click', showListView);
+  // Список задач убран: сотрудник берёт задачи строго по порядку (иначе обходит пропуски)
   document.getElementById('btnHideList').addEventListener('click', showCardView);
 
   // Разбор

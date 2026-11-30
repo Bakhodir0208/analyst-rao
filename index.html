@@ -356,18 +356,11 @@
             </div>
           </div>
 
-          <!-- Переключатель на список -->
-          <button class="btn-list-toggle" id="btnShowList">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-            Список задач
-          </button>
 
           <!-- Кнопки результата 2×2 -->
           <div class="result-grid">
             <button class="result-btn btn-found"        id="rbFound"       data-result="Найдено">✅ Найдено</button>
             <button class="result-btn btn-notfound"     id="rbNotFound"    data-result="Не найдено">❌ Не найдено</button>
-            <button class="result-btn btn-found-err"    id="rbFoundErr"    data-result="Найдено + ошибка">✅⚠ Найдено + ошибка</button>
-            <button class="result-btn btn-notfound-err" id="rbNotFoundErr" data-result="Не найдено + ошибка">❌⚠ Не найдено + ошибка</button>
           </div>
 
           <!-- Кнопка «На разбор» — полная ширина -->
@@ -378,6 +371,11 @@
           <!-- Кнопка «Перезапись / Товар найден» — полная ширина -->
           <button class="result-btn btn-skip" id="rbSkip" data-result="Перезапись / Товар найден">
             🔄 Перезапись / Товар найден
+          </button>
+
+          <!-- Кнопка «Пропустить» — максимум 25% от выданных задач за день -->
+          <button class="result-btn btn-pass" id="rbPass" data-result="Пропуск">
+            ⏭ Пропустить <span id="rbPassLeft" class="pass-left"></span>
           </button>
 
         </div><!-- /missing-card-view -->
@@ -448,8 +446,6 @@
           <div class="result-grid razbor-result-grid">
             <button class="result-btn btn-found razbor-final-btn"        data-result="Найдено">✅ Найдено</button>
             <button class="result-btn btn-notfound razbor-final-btn"     data-result="Не найдено">❌ Не найдено</button>
-            <button class="result-btn btn-found-err razbor-final-btn"    data-result="Найдено + ошибка">✅⚠ Найдено + ошибка</button>
-            <button class="result-btn btn-notfound-err razbor-final-btn" data-result="Не найдено + ошибка">❌⚠ Не найдено + ошибка</button>
           </div>
 
         </div><!-- /razbor-card-view -->

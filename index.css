@@ -2389,3 +2389,22 @@ body.role-helper .app-header.is-auth .app-brand { display: flex !important; }
 }
 .fbs-hact-pos:active { transform: scale(0.98); }
 .fbs-hact-pos .fbs-hist-recheck { grid-column: auto; margin: 0; align-self: center; }
+
+/* ── «Пропустить» в миссинге (лимит 25%) ── */
+.btn-pass {
+  width: 100%;
+  margin-top: 8px;
+  background: rgba(148,163,184,0.08);
+  border-color: rgba(148,163,184,0.3);
+  color: #cbd5e1;
+  font-size: 0.83rem;
+}
+.btn-pass:hover:not(:disabled) {
+  background: rgba(148,163,184,0.16);
+  border-color: rgba(148,163,184,0.5);
+}
+.btn-pass:disabled { opacity: 0.45; }
+.btn-pass .pass-left { opacity: 0.75; font-weight: 500; margin-left: 4px; }
+
+.result-grid .result-wide { grid-column: 1 / -1; }
+.btn-pass.pass-penalty { color: #fda4af; border-color: rgba(244,63,94,0.35); }
