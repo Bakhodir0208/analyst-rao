@@ -1,4 +1,4 @@
-const CACHE = 'rao-v16';
+const CACHE = 'rao-v17';
 const ASSETS = ['./', './index.html', './index.css', './app.js'];
 
 self.addEventListener('install', e => {

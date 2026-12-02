@@ -490,7 +490,7 @@ async function refreshMissingTasksInBackground() {
   try {
     const result = await apiGet({ action: 'getMissingTasks', id: state.employeeId });
     if (result && result.success) {
-      const newTasks = result.tasks || [];
+      const newTasks = (result.tasks || []).filter(t => t.result !== 'На разбор');
       const newRazbor = result.razborTasks || [];
 
       state.missing.razborTasks = newRazbor;
@@ -528,7 +528,7 @@ async function initMissingScreen() {
       return;
     }
 
-    state.missing.tasks        = result.tasks || [];
+    state.missing.tasks        = (result.tasks || []).filter(t => t.result !== 'На разбор');
     state.missing.razborTasks  = result.razborTasks || [];
     state.missing.currentIndex = 0;
     setMissingSkipInfo(result);
@@ -693,7 +693,7 @@ async function submitMissingResult(result, foundQty, foundKey, targetTask) {
       return item;
     }
     return t;
-  }).filter(t => result === 'На разбор' || t.result === 'На разбор' || !t.result);
+  }).filter(t => !t.result); // «На разбор» уходит в бэклог, основная очередь — только без статуса
 
   state.missing.razborTasks = state.missing.razborTasks.map(t => {
     if (t.row === task.row) {
@@ -1148,13 +1148,17 @@ async function submitRazborFinalResult(result, task, foundQty, foundKey) {
     state.missing.tasks       = state.missing.tasks.filter(t => t.row !== task.row);
     updateRazborBadge();
 
-    if (state.missing.tasks.length === 0) {
-      setMissingState('done');
-    } else {
+    if (state.missing.razborTasks.length > 0) {
       document.getElementById('razbor-list-view').style.display = 'block';
       document.getElementById('razbor-card-view').style.display = 'none';
       renderRazborList();
+    } else if (state.missing.tasks.length === 0) {
+      setMissingState('done');
+    } else {
+      setMissingState('tasks');
+      renderMissingTask();
     }
+    fetchPlanPercent();
   } catch(e) {
     showError('Ошибка. Попробуйте снова.');
   } finally {
