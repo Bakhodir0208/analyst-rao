@@ -459,6 +459,13 @@ var MISSING_NORM_SUM   = 37000000; // сум найденного = 100%
 var BEZSHK_NORM        = 150;      // уникальных ШК = 100%
 var MISSING_SKIP_LIMIT = 0.25;     // пропуски без штрафа: 25% от нормы (по сумме)
 var MISSING_SKIP_TEXT  = 'Пропуск';
+var NEW_NORMS_FROM     = '2026-12-01'; // новые нормы (сумма 37 млн, БезШК 150, пропуски) — с этой даты; до неё старая логика
+
+/** dd.MM.yyyy → yyyy-MM-dd (для сравнения дат строкой) */
+function normsDateKey(dStr) {
+  var m = String(dStr || '').match(/(\d{2})\.(\d{2})\.(\d{4})/);
+  return m ? (m[3] + '-' + m[2] + '-' + m[1]) : '';
+}
 function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, extraWorkRows, logHeaderMap, extraHeaderMap) {
   if (!employeeName || !targetDateStr) return 0;
 
@@ -468,6 +475,8 @@ function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, ext
   var bpUniqueSkus = {};
   var missingFoundSum = 0;
   var missingSkipSum = 0;
+  var oldPercent = 0; // старая логика миссинга (до NEW_NORMS_FROM)
+  var isNewNorms = normsDateKey(targetDateStr) >= NEW_NORMS_FROM;
   var tz = Session.getScriptTimeZone();
 
   // 1. Поиск Миссинга, Поиск БП и Обработка БезШК
@@ -520,6 +529,10 @@ function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, ext
       if (workType === 'Поиск БП' || col7Val === 'Поиск БП' || res === 'Поиск БП') {
         var key = barcode || ('bp_idx_' + i);
         bpUniqueSkus[key] = true;
+      } else if (!isNewNorms && res === 'Найдено') {
+        oldPercent += 4.16;
+      } else if (!isNewNorms && (res === 'Найдено + ошибка' || res === 'Не найдено + ошибка')) {
+        oldPercent += 8.32;
       } else if (res === 'Найдено' || res === 'Найдено + ошибка') {
         var colSum = (logHeaderMap && logHeaderMap['сумма найденно'] !== undefined) ? logHeaderMap['сумма найденно'] : 14;
         missingFoundSum += parseFloat(String(row[colSum] || '').replace(/\s+/g, '').replace(',', '.')) || 0;
@@ -539,10 +552,14 @@ function calculateEmployeeDailyPercent(employeeName, targetDateStr, logRows, ext
   totalPercent += (uniqueBpCount * 0.79);
 
   var uniqueBezshkCount = Object.keys(bezshkUniqueBarcodes).length;
-  totalPercent += (uniqueBezshkCount * 100 / BEZSHK_NORM);
-
-  var skipPenalty = Math.max(0, missingSkipSum - MISSING_NORM_SUM * MISSING_SKIP_LIMIT);
-  totalPercent += (Math.max(0, missingFoundSum - skipPenalty) * 100 / MISSING_NORM_SUM);
+  if (isNewNorms) {
+    totalPercent += (uniqueBezshkCount * 100 / BEZSHK_NORM);
+    var skipPenalty = Math.max(0, missingSkipSum - MISSING_NORM_SUM * MISSING_SKIP_LIMIT);
+    totalPercent += (Math.max(0, missingFoundSum - skipPenalty) * 100 / MISSING_NORM_SUM);
+  } else {
+    totalPercent += (uniqueBezshkCount * 0.66);
+    totalPercent += oldPercent;
+  }
 
   // 2. Доп работы (каждый час = 9.09%)
   if (extraWorkRows && extraWorkRows.length > 0) {
