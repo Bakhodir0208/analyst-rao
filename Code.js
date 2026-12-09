@@ -1587,140 +1587,277 @@ function mapBpHeaders(headers) {
   return colMap;
 }
 
+// ═══════════════════════════════════════════════════════════
+//  ПОИСК БП — оптимизировано (12.2026)
+//  • список задач кешируется на 60 сек (один на всех), блокировки — в кеше (write-through)
+//  • проверенные ячейки хранятся в колонке «Проверенные ячейки» Рабочего листа
+//    (формат «ячейка=шт; ячейка=шт»), лог «Детали поиска» больше не читается целиком
+//  • запись блокировок и результатов — под LockService
+// ═══════════════════════════════════════════════════════════
+var BP_CHECKED_HEADER  = 'Проверенные ячейки';
+var BP_TASKS_CACHE_KEY = 'BP_TASKS_V2';
+var BP_TASKS_CACHE_SEC = 60;
+var BP_LOCKS_CACHE_KEY = 'BP_LOCKS_V2';
+var BP_RECENT_KEY      = 'BP_RECENT_V2';
+var BP_RECENT_TTL_MS   = 3 * 60 * 1000;
+var BP_LOCK_TTL_MS     = 4 * 60 * 60 * 1000;
+var BP_CELL_RE         = /^[A-Za-z0-9]+(\.\d+)+$/;
+
+function bpWithLock(fn) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) throw new Error('Сервер занят, попробуйте ещё раз');
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+function bpParseCells(text) {
+  return String(text || '').split(/[\n,;]+/)
+    .map(function (x) { return x.trim(); })
+    .filter(function (x) { return x && BP_CELL_RE.test(x); });
+}
+
+/** «ячейка=шт; ячейка=шт» → { ячейка: шт } */
+function bpParseChecked(text) {
+  var map = {};
+  String(text || '').split(/[;\n]+/).forEach(function (part) {
+    var p = part.trim();
+    if (!p) return;
+    var eq = p.lastIndexOf('=');
+    var cell = (eq >= 0 ? p.slice(0, eq) : p).trim();
+    if (cell) map[cell] = eq >= 0 ? (parseInt(p.slice(eq + 1), 10) || 0) : 0;
+  });
+  return map;
+}
+
+function bpFormatChecked(map) {
+  return Object.keys(map).map(function (c) { return c + '=' + (map[c] || 0); }).join('; ');
+}
+
+function bpFindCheckedCol(headers) {
+  var want = BP_CHECKED_HEADER.toLowerCase();
+  for (var i = 0; i < headers.length; i++) {
+    if (String(headers[i] || '').trim().toLowerCase() === want) return i;
+  }
+  return -1;
+}
+
+/** Создаёт колонку «Проверенные ячейки» (один раз) и заполняет её из лога «Детали поиска». Вызывать под локом. */
+function ensureBpCheckedColumn(bpSs, mainSheet) {
+  var lastCol = mainSheet.getLastColumn();
+  var headers = mainSheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  var idx = bpFindCheckedCol(headers);
+  if (idx >= 0) return idx;
+
+  var col = lastCol + 1;
+  mainSheet.getRange(1, col).setValue(BP_CHECKED_HEADER);
+  var lastRow = mainSheet.getLastRow();
+  var logSheet = bpSs.getSheetByName('Детали поиска');
+  if (logSheet && lastRow >= 2 && logSheet.getLastRow() >= 2) {
+    var ld = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 5).getValues();
+    var per = {};
+    for (var i = 0; i < ld.length; i++) {
+      var ri = parseInt(ld[i][1], 10), c = String(ld[i][3] || '').trim();
+      if (!ri || !c) continue;
+      (per[ri] = per[ri] || {})[c] = parseInt(ld[i][4], 10) || 0;
+    }
+    var out = [];
+    for (var r = 2; r <= lastRow; r++) out.push([per[r] ? bpFormatChecked(per[r]) : '']);
+    mainSheet.getRange(2, col, out.length, 1).setValues(out);
+  }
+  return col - 1;
+}
+
+// ── Кеш больших объектов (gzip + base64, по частям ≤ 90 КБ) ──
+function bpCachePut(key, obj, sec) {
+  try {
+    var gz = Utilities.gzip(Utilities.newBlob(JSON.stringify(obj), 'application/json'));
+    var b64 = Utilities.base64Encode(gz.getBytes());
+    var size = 90000, n = Math.ceil(b64.length / size) || 1;
+    if (n > 50) return;
+    var parts = {};
+    for (var i = 0; i < n; i++) parts[key + '_' + i] = b64.substr(i * size, size);
+    parts[key + '_n'] = String(n);
+    CacheService.getScriptCache().putAll(parts, sec);
+  } catch (e) { console.warn('bpCachePut: ' + e); }
+}
+
+function bpCacheGet(key) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var n = parseInt(cache.get(key + '_n'), 10);
+    if (!n) return null;
+    var keys = [];
+    for (var i = 0; i < n; i++) keys.push(key + '_' + i);
+    var got = cache.getAll(keys), b64 = '';
+    for (var j = 0; j < n; j++) {
+      if (got[keys[j]] === undefined || got[keys[j]] === null) return null;
+      b64 += got[keys[j]];
+    }
+    var blob = Utilities.newBlob(Utilities.base64Decode(b64), 'application/x-gzip');
+    return JSON.parse(Utilities.ungzip(blob).getDataAsString('UTF-8'));
+  } catch (e) { console.warn('bpCacheGet: ' + e); return null; }
+}
+
+// ── Недавно проверенные ячейки (чтобы кешированный список не выдавал их повторно) ──
+function bpRecentGet() {
+  try {
+    var raw = CacheService.getScriptCache().get(BP_RECENT_KEY);
+    var list = raw ? JSON.parse(raw) : [];
+    var now = Date.now();
+    return list.filter(function (x) { return now - x.t < BP_RECENT_TTL_MS; });
+  } catch (e) { return []; }
+}
+
+function bpRecentAdd(rowIndex, cell) {
+  try {
+    var list = bpRecentGet();
+    list.push({ k: rowIndex + '|' + cell, t: Date.now() });
+    if (list.length > 2000) list = list.slice(-2000);
+    CacheService.getScriptCache().put(BP_RECENT_KEY, JSON.stringify(list), 600);
+  } catch (e) {}
+}
+
+// ── Блокировки зон ──
+function bpLockRowsToList(rows) {
+  var now = Date.now(), out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var t = new Date(rows[i][3]).getTime();
+    if (isNaN(t) || now - t > BP_LOCK_TTL_MS) continue;
+    out.push({
+      warehouse: String(rows[i][0] || '').trim(),
+      floor:     String(rows[i][1] || '').trim(),
+      employee:  String(rows[i][2] || '').trim(),
+      date:      new Date(t).toISOString()
+    });
+  }
+  return out;
+}
+
+function bpLocksCachePut(rows) {
+  try { CacheService.getScriptCache().put(BP_LOCKS_CACHE_KEY, JSON.stringify(bpLockRowsToList(rows)), 21600); } catch (e) {}
+}
+
+function bpLocksGet(bpSsOrNull) {
+  try {
+    var raw = CacheService.getScriptCache().get(BP_LOCKS_CACHE_KEY);
+    if (raw) {
+      var now = Date.now();
+      return JSON.parse(raw).filter(function (l) { return now - new Date(l.date).getTime() <= BP_LOCK_TTL_MS; });
+    }
+  } catch (e) {}
+  var bpSs = bpSsOrNull || getBpSpreadsheet();
+  if (!bpSs) return [];
+  var lockSheet = bpSs.getSheetByName('Блокировки');
+  if (!lockSheet || lockSheet.getLastRow() < 2) { bpLocksCachePut([]); return []; }
+  var rows = lockSheet.getRange(2, 1, lockSheet.getLastRow() - 1, 4).getValues();
+  bpLocksCachePut(rows);
+  return bpLockRowsToList(rows);
+}
+
+/** Перезаписывает лист «Блокировки» и обновляет кеш. Вызывать под локом. */
+function bpWriteLocks(lockSheet, header, rows) {
+  var head = (header && header.length >= 4) ? header.slice(0, 4) : ['Склад', 'Этаж', 'Сотрудник ФИО', 'Дата блокировки'];
+  var all = [head].concat(rows.map(function (r) { return [r[0], r[1], r[2], r[3]]; }));
+  lockSheet.clearContents();
+  lockSheet.getRange(1, 1, all.length, 4).setValues(all);
+  bpLocksCachePut(rows);
+}
+
+function bpIsExpiredLockRow(row) {
+  var t = new Date(row[3]).getTime();
+  return isNaN(t) || (Date.now() - t > BP_LOCK_TTL_MS);
+}
+
+/** Используется и «Поиском актов»: чистит просроченные брони (вызывается под локом). */
 function cleanExpiredBpLocks(bpSs) {
   if (!bpSs) return;
   var lockSheet = bpSs.getSheetByName('Блокировки');
   if (!lockSheet) return;
   var data = lockSheet.getDataRange().getValues();
   if (data.length < 2) return;
-  var now = new Date().getTime();
-  var fourHoursMs = 4 * 60 * 60 * 1000;
-
-  var validRows = [data[0]];
-  var changed = false;
-
-  for (var i = 1; i < data.length; i++) {
-    var lockTime = new Date(data[i][3]).getTime();
-    if (!isNaN(lockTime) && (now - lockTime <= fourHoursMs)) {
-      validRows.push(data[i]);
-    } else {
-      changed = true;
-    }
-  }
-
-  if (changed) {
-    lockSheet.clearContents();
-    if (validRows.length > 0) {
-      lockSheet.getRange(1, 1, validRows.length, validRows[0].length).setValues(validRows);
-    }
-  }
+  var valid = data.slice(1).filter(function (r) { return !bpIsExpiredLockRow(r); });
+  if (valid.length !== data.length - 1) bpWriteLocks(lockSheet, data[0], valid);
 }
 
-function handleGetBpTasks() {
-  var bpSs = getBpSpreadsheet();
-  if (!bpSs) return jsonOk({ success: false, error: 'Не удалось открыть таблицу БП по ID' });
-
-  cleanExpiredBpLocks(bpSs);
-
+// ── Список задач ──
+function bpBuildTasks(bpSs) {
   var mainSheet = bpSs.getSheetByName('Рабочий лист') || bpSs.getSheets()[0];
-  var logSheet  = bpSs.getSheetByName('Детали поиска');
+  var data = mainSheet.getDataRange().getValues();
+  if (data.length < 2) return [];
 
-  var mainData = mainSheet.getDataRange().getValues();
-  if (mainData.length < 2) {
-    return jsonOk({ success: true, tasks: [], locks: [] });
-  }
-
-  var headers = mainData[0];
-  var colMap  = mapBpHeaders(headers);
-
-  var checkedCells = {};
-  if (logSheet) {
-    var logData = logSheet.getDataRange().getValues();
-    for (var i = 1; i < logData.length; i++) {
-      var rowIdx = String(logData[i][1]).trim();
-      var cellName = String(logData[i][3]).trim();
-      if (!checkedCells[rowIdx]) checkedCells[rowIdx] = {};
-      checkedCells[rowIdx][cellName] = true;
-    }
+  var colMap = mapBpHeaders(data[0]);
+  var chk = bpFindCheckedCol(data[0]);
+  if (chk < 0) {
+    chk = bpWithLock(function () { return ensureBpCheckedColumn(bpSs, mainSheet); });
+    data = mainSheet.getDataRange().getValues();
   }
 
   var tasks = [];
-  for (var r = 1; r < mainData.length; r++) {
-    var row = mainData[r];
+  for (var r = 1; r < data.length; r++) {
+    var row = data[r];
     var status    = String(row[colMap.status] || '').trim();
     var warehouse = String(row[colMap.warehouse] || '').trim();
+    if (status !== '' || warehouse === '') continue;
 
-    if (status === '' && warehouse !== '') {
-      var barcode    = String(row[colMap.barcode] || '').trim();
-      var cellText   = String(row[colMap.cells] || '').trim();
-      var rawTarget = colMap.targetQty !== -1 ? row[colMap.targetQty] : 1;
-      var targetQty = 1;
-      if (rawTarget !== undefined && rawTarget !== null && rawTarget !== '') {
-        var parsedT = parseInt(String(rawTarget).replace(/\s+/g, ''));
-        if (!isNaN(parsedT) && parsedT > 0) targetQty = parsedT;
-      }
-      var ticketLink = colMap.ticketLink !== -1 ? String(row[colMap.ticketLink] || '').trim() : '';
+    var barcode  = String(row[colMap.barcode] || '').trim();
+    var allCells = bpParseCells(row[colMap.cells]);
+    if (!barcode || !allCells.length) continue;
 
-      if (!barcode || !cellText) continue;
-
-      var rawCells = cellText.split(/[\n,;]+/);
-      var cellsForThisRow = [];
-
-      for (var c = 0; c < rawCells.length; c++) {
-        var cell = rawCells[c].trim();
-        if (!cell || !/^[A-Za-z0-9]+(\.\d+)+$/.test(cell)) continue;
-        var isChecked = checkedCells[r + 1] && checkedCells[r + 1][cell];
-        if (!isChecked) cellsForThisRow.push(cell);
-      }
-
-      var totalValidCellsCount = rawCells.filter(function(x) {
-        return x.trim() !== '' && /^[A-Za-z0-9]+(\.\d+)+$/.test(x.trim());
-      }).length;
-
-      for (var k = 0; k < cellsForThisRow.length; k++) {
-        var cellItem = cellsForThisRow[k];
-        var finalWarehouse = warehouse;
-        if (cellItem.indexOf('SR') === 0 || cellItem.indexOf('BR') === 0) {
-          finalWarehouse = 'Сергели';
-        }
-        tasks.push({
-          rowIndex: r + 1,
-          barcode: barcode,
-          warehouse: finalWarehouse,
-          cell: cellItem,
-          targetQty: targetQty,
-          ticketLink: ticketLink,
-          totalCellsCount: totalValidCellsCount,
-          assignedTo: colMap.employee !== -1 ? String(row[colMap.employee] || '').trim() : '',
-          productId: colMap.productId !== -1 ? String(row[colMap.productId] || '').trim() : ''
-        });
-      }
+    var targetQty = 1;
+    if (colMap.targetQty !== -1) {
+      var t = parseInt(String(row[colMap.targetQty] || '').replace(/\s+/g, ''), 10);
+      if (!isNaN(t) && t > 0) targetQty = t;
     }
-  }
+    var checked    = bpParseChecked(row[chk]);
+    var ticketLink = colMap.ticketLink !== -1 ? String(row[colMap.ticketLink] || '').trim() : '';
+    var assignedTo = colMap.employee  !== -1 ? String(row[colMap.employee]  || '').trim() : '';
+    var productId  = colMap.productId !== -1 ? String(row[colMap.productId] || '').trim() : '';
 
-  var locksList = [];
-  var lockSheet = bpSs.getSheetByName('Блокировки');
-  if (lockSheet) {
-    var lockData = lockSheet.getDataRange().getValues();
-    for (var i = 1; i < lockData.length; i++) {
-      locksList.push({
-        warehouse: String(lockData[i][0] || '').trim(),
-        floor:     String(lockData[i][1] || '').trim(),
-        employee:  String(lockData[i][2] || '').trim(),
-        date:      lockData[i][3]
+    for (var k = 0; k < allCells.length; k++) {
+      var cell = allCells[k];
+      if (checked[cell] !== undefined) continue;
+      tasks.push({
+        rowIndex: r + 1,
+        barcode: barcode,
+        warehouse: (cell.indexOf('SR') === 0 || cell.indexOf('BR') === 0) ? 'Сергели' : warehouse,
+        cell: cell,
+        targetQty: targetQty,
+        ticketLink: ticketLink,
+        totalCellsCount: allCells.length,
+        assignedTo: assignedTo,
+        productId: productId
       });
     }
   }
-
-  return jsonOk({ success: true, tasks: tasks, locks: locksList });
+  return tasks;
 }
 
+function handleGetBpTasks() {
+  var bpSs = null;
+  var tasks = bpCacheGet(BP_TASKS_CACHE_KEY);
+  if (!tasks) {
+    bpSs = getBpSpreadsheet();
+    if (!bpSs) return jsonOk({ success: false, error: 'Не удалось открыть таблицу БП по ID' });
+    tasks = bpBuildTasks(bpSs);
+    bpCachePut(BP_TASKS_CACHE_KEY, tasks, BP_TASKS_CACHE_SEC);
+  }
+
+  var recent = bpRecentGet();
+  if (recent.length) {
+    var done = {};
+    recent.forEach(function (x) { done[x.k] = true; });
+    tasks = tasks.filter(function (t) { return !done[t.rowIndex + '|' + t.cell]; });
+  }
+
+  return jsonOk({ success: true, tasks: tasks, locks: bpLocksGet(bpSs) });
+}
+
+// ── Результат проверки ячейки ──
 function handleLogBpResult(data) {
-  var rowIndex   = parseInt(data.rowIndex);
+  var rowIndex   = parseInt(data.rowIndex, 10);
   var barcode    = String(data.barcode || '').trim();
   var targetCell = String(data.cell || '').trim();
   var cell       = String(data.foundKey || data.cell || '').trim();
-  var foundQty   = parseInt(data.foundQty) || 0;
+  var foundQty   = parseInt(data.foundQty, 10) || 0;
   var employee   = String(data.employeeName || data.employee || '').trim();
 
   if (!rowIndex || !barcode || !cell || !employee) {
@@ -1731,184 +1868,141 @@ function handleLogBpResult(data) {
   if (!bpSs) return jsonOk({ success: false, error: 'Ошибка подключения к внешней базе БП' });
 
   var mainSheet = bpSs.getSheetByName('Рабочий лист') || bpSs.getSheets()[0];
-  var logSheet  = bpSs.getSheetByName('Детали поиска');
-  if (!logSheet) {
-    logSheet = bpSs.insertSheet('Детали поиска');
-    logSheet.appendRow(['Дата проверки', 'Индекс строки', 'Штрихкод', 'Ячейка', 'Найдено шт.', 'Сотрудник ФИО']);
-  }
-
-  // 1. Запись во внешнюю таблицу БП (Детали поиска) - фиксируем проверку конкретной ячейки задачи
   var checkCellKey = targetCell || cell;
-  logSheet.appendRow([new Date(), rowIndex, barcode, checkCellKey, foundQty, employee]);
+  var res;
 
-  var headers = mainSheet.getRange(1, 1, 1, mainSheet.getLastColumn()).getValues()[0];
-  var colMap  = mapBpHeaders(headers);
+  try {
+    res = bpWithLock(function () {
+      var logSheet = bpSs.getSheetByName('Детали поиска');
+      if (!logSheet) {
+        logSheet = bpSs.insertSheet('Детали поиска');
+        logSheet.appendRow(['Дата проверки', 'Индекс строки', 'Штрихкод', 'Ячейка', 'Найдено шт.', 'Сотрудник ФИО']);
+      }
 
-  var rowRange  = mainSheet.getRange(rowIndex, 1, 1, mainSheet.getLastColumn());
-  var rowValues = rowRange.getValues()[0];
+      var lastCol = mainSheet.getLastColumn();
+      var headers = mainSheet.getRange(1, 1, 1, lastCol).getValues()[0];
+      var colMap  = mapBpHeaders(headers);
+      var chk = bpFindCheckedCol(headers);
+      if (chk < 0) { chk = ensureBpCheckedColumn(bpSs, mainSheet); lastCol = mainSheet.getLastColumn(); }
 
-  var cellText = String(rowValues[colMap.cells] || '').trim();
-  var rawCells = cellText.split(/[\n,;]+/);
-  var allRequiredCells = [];
-  for (var c = 0; c < rawCells.length; c++) {
-    var cl = rawCells[c].trim();
-    if (cl && /^[A-Za-z0-9]+(\.\d+)+$/.test(cl)) allRequiredCells.push(cl);
+      var rowValues = mainSheet.getRange(rowIndex, 1, 1, lastCol).getValues()[0];
+      var rowBarcode = String(rowValues[colMap.barcode] || '').trim();
+      if (rowBarcode && rowBarcode.replace(/\D/g, '') !== barcode.replace(/\D/g, '') && rowBarcode !== barcode) {
+        return { error: 'Строка в таблице БП сместилась. Обновите список задач.' };
+      }
+
+      // история (только дописываем)
+      logSheet.appendRow([new Date(), rowIndex, barcode, checkCellKey, foundQty, employee]);
+
+      var checked = bpParseChecked(rowValues[chk]);
+      checked[checkCellKey] = foundQty;
+      mainSheet.getRange(rowIndex, chk + 1).setValue(bpFormatChecked(checked));
+
+      var required = bpParseCells(rowValues[colMap.cells]);
+      var allChecked = true, total = 0;
+      for (var k = 0; k < required.length; k++) {
+        if (checked[required[k]] === undefined) allChecked = false;
+        else total += checked[required[k]];
+      }
+
+      if (allChecked) {
+        var todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'dd.MM.yyyy');
+        if (colMap.status !== -1)     mainSheet.getRange(rowIndex, colMap.status + 1).setValue(total > 0 ? 'Найден' : 'Не найден');
+        if (colMap.foundQty !== -1)   mainSheet.getRange(rowIndex, colMap.foundQty + 1).setValue(total);
+        if (colMap.employee !== -1)   mainSheet.getRange(rowIndex, colMap.employee + 1).setValue(employee);
+        if (colMap.searchDate !== -1) mainSheet.getRange(rowIndex, colMap.searchDate + 1).setValue(todayStr);
+      }
+      bpRecentAdd(rowIndex, checkCellKey);
+      return { allChecked: allChecked, total: total };
+    });
+  } catch (e) {
+    return jsonOk({ success: false, error: String(e && e.message || e) });
   }
+  if (res.error) return jsonOk({ success: false, error: res.error });
 
-  var logData = logSheet.getDataRange().getValues();
-  var checkedCellsInfo = {};
-  for (var i = 1; i < logData.length; i++) {
-    if (parseInt(logData[i][1]) === rowIndex) {
-      var lCell = String(logData[i][3] || '').trim();
-      var lQty  = parseInt(logData[i][4]) || 0;
-      checkedCellsInfo[lCell] = lQty;
-    }
-  }
-
-  var allChecked = true;
-  var totalFoundQty = 0;
-  for (var k = 0; k < allRequiredCells.length; k++) {
-    var reqCell = allRequiredCells[k];
-    if (checkedCellsInfo[reqCell] === undefined) {
-      allChecked = false;
-    } else {
-      totalFoundQty += checkedCellsInfo[reqCell];
-    }
-  }
-
-  // 2. Только после проверки ВСЕХ ячеек СКУ записываем финальный итог сотруднику в Лог РАО и обновляем Главную таблицу
-  if (allChecked) {
-    var todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'dd.MM.yyyy');
-    var finalStatus = totalFoundQty > 0 ? 'Найден' : 'Не найден';
-
-    if (colMap.status !== -1)     mainSheet.getRange(rowIndex, colMap.status + 1).setValue(finalStatus);
-    if (colMap.foundQty !== -1)   mainSheet.getRange(rowIndex, colMap.foundQty + 1).setValue(totalFoundQty);
-    if (colMap.employee !== -1)   mainSheet.getRange(rowIndex, colMap.employee + 1).setValue(employee);
-    if (colMap.searchDate !== -1) mainSheet.getRange(rowIndex, colMap.searchDate + 1).setValue(todayStr);
-
-    // Запись 1 проверенного СКУ в локальный лог РАО сотрудника (Лог обработки - [Месяц])
+  // 1 закрытый СКУ → в лог РАО сотрудника (Лог обработки - [Месяц])
+  if (res.allChecked) {
     try {
-      var ss = SpreadsheetApp.getActiveSpreadsheet();
-      var raoLogSheet = getOrCreateMissingLogSheet(ss);
-      raoLogSheet.appendRow([
-        new Date(),
-        data.employeeId   || '',
-        employee,
-        barcode,
+      getOrCreateMissingLogSheet(SpreadsheetApp.getActiveSpreadsheet()).appendRow([
+        new Date(), data.employeeId || '', employee, barcode,
         '', '', '', 'Поиск БП',
-        checkCellKey,
-        cell,
-        (totalFoundQty > 0 ? 'Найдено' : 'Не найдено'),
-        1, 0, totalFoundQty, 0,
+        checkCellKey, cell,
+        (res.total > 0 ? 'Найдено' : 'Не найдено'),
+        1, 0, res.total, 0,
         'Поиск БП'
       ]);
     } catch (eRaoLog) {}
   }
 
-  return jsonOk({ success: true, allChecked: allChecked, totalFoundQty: totalFoundQty });
+  return jsonOk({ success: true, allChecked: res.allChecked, totalFoundQty: res.total });
 }
 
+// ── Занять / освободить зону ──
 function handleLockBpZone(data) {
   var warehouse = String(data.warehouse || '').trim();
   var floor     = String(data.floor || '').trim();
   var employee  = String(data.employee || '').trim();
   if (!warehouse || !floor || !employee) return jsonOk({ success: false, error: 'Неполные данные' });
-
-  // Персональный поиск по назначенным задачам не зависит от общих блокировок свободного поиска
-  if (warehouse === 'Назначено мне') {
-    return jsonOk({ success: true });
-  }
+  if (warehouse === 'Назначено мне') return jsonOk({ success: true });
 
   var bpSs = getBpSpreadsheet();
   if (!bpSs) return jsonOk({ success: false, error: 'Ошибка подключения к БП' });
 
-  cleanExpiredBpLocks(bpSs);
-
-  var lockSheet = bpSs.getSheetByName('Блокировки');
-  if (!lockSheet) {
-    lockSheet = bpSs.insertSheet('Блокировки');
-    lockSheet.appendRow(['Склад', 'Этаж', 'Сотрудник ФИО', 'Дата блокировки']);
-  }
-
-  var lockData = lockSheet.getDataRange().getValues();
-
-  // 1. Проверяем, не занята ли эта зона ДРУГИМ сотрудником
-  for (var i = 1; i < lockData.length; i++) {
-    var lW = String(lockData[i][0] || '').trim();
-    var lF = String(lockData[i][1] || '').trim();
-    var lE = String(lockData[i][2] || '').trim();
-
-    if (lW === warehouse && lF === floor) {
-      if (!isEmployeeMatch(lE, employee)) {
-        return jsonOk({ success: false, error: 'Эта зона уже занята сотрудником: ' + lE });
+  try {
+    return bpWithLock(function () {
+      var lockSheet = bpSs.getSheetByName('Блокировки');
+      if (!lockSheet) {
+        lockSheet = bpSs.insertSheet('Блокировки');
+        lockSheet.appendRow(['Склад', 'Этаж', 'Сотрудник ФИО', 'Дата блокировки']);
       }
-    }
+      var lockData = lockSheet.getDataRange().getValues();
+      var rows = lockData.slice(1).filter(function (r) { return !bpIsExpiredLockRow(r); });
+
+      for (var i = 0; i < rows.length; i++) {
+        var lW = String(rows[i][0] || '').trim(), lF = String(rows[i][1] || '').trim(), lE = String(rows[i][2] || '').trim();
+        if (lW === warehouse && lF === floor && !isEmployeeMatch(lE, employee)) {
+          return jsonOk({ success: false, error: 'Эта зона уже занята сотрудником: ' + lE });
+        }
+      }
+      rows = rows.filter(function (r) {
+        return !(isEmployeeMatch(String(r[2] || '').trim(), employee) && String(r[0] || '').trim() === warehouse);
+      });
+      rows.push([warehouse, floor, employee, new Date()]);
+      bpWriteLocks(lockSheet, lockData[0], rows);
+      return jsonOk({ success: true });
+    });
+  } catch (e) {
+    return jsonOk({ success: false, error: String(e && e.message || e) });
   }
-
-  // 2. Удаляем предыдущие блокировки ЭТОГО сотрудника на ЭТОМ складе
-  var validRows = [lockData[0]];
-  for (var k = 1; k < lockData.length; k++) {
-    var rowW = String(lockData[k][0] || '').trim();
-    var rowE = String(lockData[k][2] || '').trim();
-    if (!isEmployeeMatch(rowE, employee) || rowW !== warehouse) {
-      validRows.push(lockData[k]);
-    }
-  }
-
-  // 3. Добавляем новую актуальную блокировку
-  validRows.push([warehouse, floor, employee, new Date()]);
-
-  lockSheet.clearContents();
-  lockSheet.getRange(1, 1, validRows.length, validRows[0].length).setValues(validRows);
-
-  return jsonOk({ success: true });
 }
 
 function handleUnlockBpZone(data) {
   var warehouse = String(data.warehouse || '').trim();
   var floor     = String(data.floor || '').trim();
   var employee  = String(data.employee || '').trim();
-  if (!employee) return jsonOk({ success: true });
-  if (warehouse === 'Назначено мне') return jsonOk({ success: true });
+  if (!employee || warehouse === 'Назначено мне') return jsonOk({ success: true });
 
   var bpSs = getBpSpreadsheet();
   if (!bpSs) return jsonOk({ success: true });
 
-  var lockSheet = bpSs.getSheetByName('Блокировки');
-  if (!lockSheet) return jsonOk({ success: true });
-
-  var lockData = lockSheet.getDataRange().getValues();
-  if (lockData.length < 2) return jsonOk({ success: true });
-
-  var validRows = [lockData[0]];
-  var changed = false;
-
-  for (var i = 1; i < lockData.length; i++) {
-    var lW = String(lockData[i][0] || '').trim();
-    var lF = String(lockData[i][1] || '').trim();
-    var lE = String(lockData[i][2] || '').trim();
-
-    var isEmp = isEmployeeMatch(lE, employee);
-    var isWh  = !warehouse || lW === warehouse;
-    var isFl  = !floor || lF === floor;
-
-    if (isEmp && isWh && isFl) {
-      changed = true;
-    } else {
-      validRows.push(lockData[i]);
-    }
-  }
-
-  if (changed) {
-    lockSheet.clearContents();
-    if (validRows.length > 0) {
-      lockSheet.getRange(1, 1, validRows.length, validRows[0].length).setValues(validRows);
-    }
-  }
-
+  try {
+    bpWithLock(function () {
+      var lockSheet = bpSs.getSheetByName('Блокировки');
+      if (!lockSheet) return;
+      var lockData = lockSheet.getDataRange().getValues();
+      if (lockData.length < 2) return;
+      var rows = lockData.slice(1).filter(function (r) {
+        if (bpIsExpiredLockRow(r)) return false;
+        var isEmp = isEmployeeMatch(String(r[2] || '').trim(), employee);
+        var isWh  = !warehouse || String(r[0] || '').trim() === warehouse;
+        var isFl  = !floor || String(r[1] || '').trim() === floor;
+        return !(isEmp && isWh && isFl);
+      });
+      if (rows.length !== lockData.length - 1) bpWriteLocks(lockSheet, lockData[0], rows);
+    });
+  } catch (e) {}
   return jsonOk({ success: true });
 }
-
 
 // ═══════════════════════════════════════════════════════════
 //  FBS — ПОИСК АКТОВ (лист «Поиск FBS» в таблице БП)

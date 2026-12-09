@@ -474,8 +474,9 @@ function startMissingAutoSync() {
       stopMissingAutoSync();
       return;
     }
+    if (document.hidden) return; // экран погашен — не грузим сервер
     await refreshMissingTasksInBackground();
-  }, 20000);
+  }, 60000);
 }
 
 function stopMissingAutoSync() {
@@ -1882,7 +1883,7 @@ async function submitBpTaskResult(resultType, foundKey) {
     if (res && res.success) {
       showSuccess(foundQty > 0 ? 'Товар найден! ✅' : 'Запись сохранена! ✅');
       state.bp.currentIndex++;
-      fetchPlanPercent();
+      if (res.allChecked) fetchPlanPercent(); // процент меняется только когда СКУ закрыт полностью
 
       if (state.bp.currentIndex >= tasks.length) {
         renderBpSubscreen('bp-done-view');
