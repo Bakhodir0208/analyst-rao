@@ -1652,11 +1652,17 @@ function ensureBpCheckedColumn(bpSs, mainSheet) {
   var lastRow = mainSheet.getLastRow();
   var logSheet = bpSs.getSheetByName('Детали поиска');
   if (logSheet && lastRow >= 2 && logSheet.getLastRow() >= 2) {
+    // ШК строк Рабочего листа — чтобы не перенести отметку в чужую строку
+    // (строки могли сместиться после удаления пустых строк)
+    var bcCol = mapBpHeaders(headers).barcode;
+    var rowBc = bcCol >= 0 ? mainSheet.getRange(1, bcCol + 1, lastRow, 1).getValues() : null;
+    var digits = function (v) { return String(v || '').replace(/\D/g, '') || String(v || '').trim(); };
     var ld = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 5).getValues();
     var per = {};
     for (var i = 0; i < ld.length; i++) {
       var ri = parseInt(ld[i][1], 10), c = String(ld[i][3] || '').trim();
-      if (!ri || !c) continue;
+      if (!ri || !c || ri > lastRow) continue;
+      if (rowBc && digits(rowBc[ri - 1][0]) !== digits(ld[i][2])) continue;
       (per[ri] = per[ri] || {})[c] = parseInt(ld[i][4], 10) || 0;
     }
     var out = [];
